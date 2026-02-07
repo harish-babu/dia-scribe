@@ -2,7 +2,7 @@
 """
 Local audio transcription with speaker diarization.
 Supports multi-channel audio with multiple speakers per channel.
-Optimized for Apple Silicon (M-series) Macs.
+Optimized for Apple Silicon (M-series) Macs using MLX.
 """
 
 import argparse
@@ -18,6 +18,8 @@ import torch
 
 # Load .env file from current directory or project root
 load_dotenv()
+
+import mlx_whisper
 import whisperx
 from pydub import AudioSegment
 from rich.console import Console
@@ -25,6 +27,17 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 
 console = Console()
+
+# MLX model mapping
+MLX_MODELS = {
+    "tiny": "mlx-community/whisper-tiny-mlx",
+    "base": "mlx-community/whisper-base-mlx",
+    "small": "mlx-community/whisper-small-mlx",
+    "medium": "mlx-community/whisper-medium-mlx",
+    "large-v2": "mlx-community/whisper-large-v2-mlx",
+    "large-v3": "mlx-community/whisper-large-v3-mlx",
+    "large-v3-turbo": "mlx-community/whisper-large-v3-turbo",
+}
 
 
 @dataclass
@@ -63,30 +76,13 @@ class TranscriptionResult:
         }
 
 
-def get_device() -> tuple[str, str]:
-    """
-    Detect the best available devices for inference.
-
-    Returns:
-        tuple: (whisper_device, pytorch_device)
-        - whisper_device: Device for whisperx/faster-whisper (only cpu or cuda)
-        - pytorch_device: Device for pyannote/alignment models (cpu, cuda, or mps)
-    """
+def get_pytorch_device() -> str:
+    """Detect the best available PyTorch device for pyannote/alignment."""
     if torch.cuda.is_available():
-        return "cuda", "cuda"
+        return "cuda"
     elif torch.backends.mps.is_available():
-        # whisperx uses ctranslate2 which doesn't support MPS
-        # but pyannote can use MPS for acceleration
-        return "cpu", "mps"
-    return "cpu", "cpu"
-
-
-def get_compute_type(device: str) -> str:
-    """Get appropriate compute type for the whisper device."""
-    if device == "cuda":
-        return "float16"
-    # CPU uses int8 for faster inference
-    return "int8"
+        return "mps"
+    return "cpu"
 
 
 def extract_channels(audio_path: str) -> list[tuple[int, str]]:
@@ -117,34 +113,53 @@ def extract_channels(audio_path: str) -> list[tuple[int, str]]:
 def process_channel(
     channel_idx: int,
     audio_path: str,
-    model,
+    mlx_model: str,
+    language: str | None,
     diarize_model,
     align_model,
     align_metadata,
-    device: str,
+    pytorch_device: str,
     min_speakers: int | None,
     max_speakers: int | None,
-) -> list[Utterance]:
-    """Process a single channel: transcribe, align, and diarize."""
+) -> tuple[list[Utterance], str]:
+    """Process a single channel: transcribe with MLX, align, and diarize."""
 
-    # Load audio
+    # Step 1: Transcribe with MLX Whisper (GPU accelerated on Apple Silicon)
+    transcribe_options = {}
+    if language:
+        transcribe_options["language"] = language
+
+    mlx_result = mlx_whisper.transcribe(
+        audio_path,
+        path_or_hf_repo=mlx_model,
+        **transcribe_options,
+    )
+
+    detected_language = mlx_result.get("language", "en")
+
+    # Convert MLX result to whisperx format for alignment
+    segments = []
+    for segment in mlx_result.get("segments", []):
+        segments.append({
+            "start": segment["start"],
+            "end": segment["end"],
+            "text": segment["text"],
+        })
+
+    # Step 2: Load audio for whisperx alignment and diarization
     audio = whisperx.load_audio(audio_path)
 
-    # Transcribe
-    result = model.transcribe(audio, batch_size=16)
-    detected_language = result.get("language", "en")
-
-    # Align whisper output
+    # Step 3: Align with whisperx (uses wav2vec2, supports MPS)
     result = whisperx.align(
-        result["segments"],
+        segments,
         align_model,
         align_metadata,
         audio,
-        device,
+        pytorch_device,
         return_char_alignments=False,
     )
 
-    # Diarize
+    # Step 4: Diarize with pyannote (supports MPS)
     diarize_kwargs = {}
     if min_speakers is not None:
         diarize_kwargs["min_speakers"] = min_speakers
@@ -153,7 +168,7 @@ def process_channel(
 
     diarize_segments = diarize_model(audio, **diarize_kwargs)
 
-    # Assign speakers to segments
+    # Step 5: Assign speakers to segments
     result = whisperx.assign_word_speakers(diarize_segments, result)
 
     # Convert to Utterance objects
@@ -235,7 +250,6 @@ def transcribe(
     output_format: str = "json",
     model_size: str = "medium",
     language: str | None = None,
-    device: str | None = None,
     min_speakers: int | None = None,
     max_speakers: int | None = None,
     hf_token: str | None = None,
@@ -249,7 +263,6 @@ def transcribe(
         output_format: Output format (json, txt, srt, vtt)
         model_size: Whisper model size
         language: Language code (auto-detect if None)
-        device: Compute device (auto-detect if None)
         min_speakers: Minimum speakers per channel
         max_speakers: Maximum speakers per channel
         hf_token: Hugging Face token for pyannote models
@@ -261,24 +274,19 @@ def transcribe(
         console.print(f"[red]Error: Input file not found: {input_path}[/red]")
         sys.exit(1)
 
-    # Auto-detect devices
-    # whisperx uses ctranslate2 which only supports cpu/cuda
-    # pyannote can use mps on Apple Silicon
-    if device is None or device == "auto":
-        whisper_device, pytorch_device = get_device()
-    elif device == "mps":
-        # User requested MPS but whisper can't use it
-        whisper_device = "cpu"
-        pytorch_device = "mps"
-    else:
-        whisper_device = device
-        pytorch_device = device
+    # Get MLX model path
+    mlx_model = MLX_MODELS.get(model_size)
+    if not mlx_model:
+        console.print(f"[red]Error: Unknown model size: {model_size}[/red]")
+        console.print(f"[dim]Available: {', '.join(MLX_MODELS.keys())}[/dim]")
+        sys.exit(1)
 
-    compute_type = get_compute_type(whisper_device)
+    # Get PyTorch device for alignment and diarization
+    pytorch_device = get_pytorch_device()
 
-    console.print(f"[bold]Whisper device:[/bold] {whisper_device} (compute: {compute_type})")
-    console.print(f"[bold]PyAnnote device:[/bold] {pytorch_device}")
-    console.print(f"[bold]Model:[/bold] {model_size}")
+    console.print(f"[bold]Whisper:[/bold] MLX (Apple Silicon GPU)")
+    console.print(f"[bold]PyAnnote:[/bold] {pytorch_device}")
+    console.print(f"[bold]Model:[/bold] {model_size} ({mlx_model})")
     console.print(f"[bold]Input:[/bold] {input_path}")
     console.print()
 
@@ -294,17 +302,8 @@ def transcribe(
             console=console,
         ) as progress:
 
-            # Load models
-            progress.add_task("Loading Whisper model...", total=None)
-            model = whisperx.load_model(
-                model_size,
-                whisper_device,
-                compute_type=compute_type,
-                language=language,
-            )
-
             progress.add_task("Loading alignment model...", total=None)
-            # Load alignment model (use English as default, will be updated per channel)
+            # Load alignment model for whisperx
             align_model, align_metadata = whisperx.load_align_model(
                 language_code=language or "en",
                 device=pytorch_device,
@@ -325,11 +324,12 @@ def transcribe(
             utterances, lang = process_channel(
                 channel_idx=channel_idx,
                 audio_path=channel_path,
-                model=model,
+                mlx_model=mlx_model,
+                language=language,
                 diarize_model=diarize_model,
                 align_model=align_model,
                 align_metadata=align_metadata,
-                device=pytorch_device,
+                pytorch_device=pytorch_device,
                 min_speakers=min_speakers,
                 max_speakers=max_speakers,
             )
@@ -400,7 +400,7 @@ def print_summary(result: TranscriptionResult):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Transcribe audio with speaker diarization (runs locally)",
+        description="Transcribe audio with speaker diarization (runs locally on Apple Silicon)",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
@@ -423,7 +423,7 @@ def main():
 
     parser.add_argument(
         "-m", "--model",
-        choices=["tiny", "base", "small", "medium", "large-v2", "large-v3"],
+        choices=list(MLX_MODELS.keys()),
         default="medium",
         help="Whisper model size (larger = more accurate but slower)",
     )
@@ -431,13 +431,6 @@ def main():
     parser.add_argument(
         "-l", "--language",
         help="Language code (e.g., 'en', 'es', 'fr'). Auto-detected if not specified",
-    )
-
-    parser.add_argument(
-        "-d", "--device",
-        choices=["auto", "mps", "cuda", "cpu"],
-        default="auto",
-        help="Compute device. 'auto' detects MPS on Apple Silicon",
     )
 
     parser.add_argument(
@@ -458,9 +451,6 @@ def main():
     )
 
     args = parser.parse_args()
-
-    # Handle device
-    device = None if args.device == "auto" else args.device
 
     # Get HF token - prefer huggingface-cli cache, then args, then env
     hf_token = None
@@ -488,7 +478,6 @@ def main():
         output_format=args.format,
         model_size=args.model,
         language=args.language,
-        device=device,
         min_speakers=args.min_speakers,
         max_speakers=args.max_speakers,
         hf_token=hf_token,
