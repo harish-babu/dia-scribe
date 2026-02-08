@@ -2,7 +2,7 @@
 """
 Local audio transcription with speaker diarization.
 Supports multi-channel audio with multiple speakers per channel.
-Optimized for Apple Silicon (M-series) Macs using MLX.
+Auto-detects best backend: MLX on Apple Silicon, CUDA/CPU elsewhere.
 """
 
 import argparse
@@ -12,6 +12,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from enum import Enum
 
 from dotenv import load_dotenv
 import torch
@@ -19,7 +20,6 @@ import torch
 # Load .env file from current directory or project root
 load_dotenv()
 
-import mlx_whisper
 import whisperx
 from pydub import AudioSegment
 from rich.console import Console
@@ -27,6 +27,13 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 
 console = Console()
+
+
+class WhisperBackend(Enum):
+    """Available Whisper backends."""
+    MLX = "mlx"          # Apple Silicon GPU (fastest on M-series)
+    WHISPERX = "whisperx"  # CUDA or CPU via faster-whisper
+
 
 # MLX model mapping
 MLX_MODELS = {
@@ -38,6 +45,53 @@ MLX_MODELS = {
     "large-v3": "mlx-community/whisper-large-v3-mlx",
     "large-v3-turbo": "mlx-community/whisper-large-v3-turbo",
 }
+
+# WhisperX supported models
+WHISPERX_MODELS = ["tiny", "base", "small", "medium", "large-v2", "large-v3"]
+
+
+def detect_backend() -> WhisperBackend:
+    """
+    Detect the best available Whisper backend.
+
+    Priority:
+    1. MLX on Apple Silicon (fastest)
+    2. WhisperX with CUDA
+    3. WhisperX with CPU
+    """
+    # Check for MLX (Apple Silicon)
+    try:
+        import mlx.core as mx
+        # Verify MLX is functional
+        _ = mx.array([1.0])
+        console.print("[dim]MLX detected - using Apple Silicon GPU[/dim]")
+        return WhisperBackend.MLX
+    except (ImportError, Exception):
+        pass
+
+    # Fall back to whisperx (CUDA or CPU)
+    if torch.cuda.is_available():
+        console.print("[dim]CUDA detected - using GPU acceleration[/dim]")
+    else:
+        console.print("[dim]Using CPU (no GPU acceleration available)[/dim]")
+
+    return WhisperBackend.WHISPERX
+
+
+def get_pytorch_device() -> str:
+    """Detect the best available PyTorch device for pyannote/alignment."""
+    if torch.cuda.is_available():
+        return "cuda"
+    elif torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def get_whisperx_device() -> tuple[str, str]:
+    """Get device and compute type for whisperx."""
+    if torch.cuda.is_available():
+        return "cuda", "float16"
+    return "cpu", "int8"
 
 
 @dataclass
@@ -65,6 +119,7 @@ class TranscriptionResult:
     input_file: str
     num_channels: int
     language: str
+    backend: str
     utterances: list[Utterance] = field(default_factory=list)
 
     def to_dict(self) -> dict:
@@ -72,17 +127,9 @@ class TranscriptionResult:
             "input_file": self.input_file,
             "num_channels": self.num_channels,
             "language": self.language,
+            "backend": self.backend,
             "utterances": [u.to_dict() for u in self.utterances],
         }
-
-
-def get_pytorch_device() -> str:
-    """Detect the best available PyTorch device for pyannote/alignment."""
-    if torch.cuda.is_available():
-        return "cuda"
-    elif torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
 
 
 def extract_channels(audio_path: str) -> list[tuple[int, str]]:
@@ -110,11 +157,65 @@ def extract_channels(audio_path: str) -> list[tuple[int, str]]:
     return temp_files
 
 
+def transcribe_with_mlx(audio_path: str, model_size: str, language: str | None) -> tuple[list[dict], str]:
+    """Transcribe using MLX Whisper (Apple Silicon GPU)."""
+    import mlx_whisper
+
+    mlx_model = MLX_MODELS.get(model_size)
+    if not mlx_model:
+        # Fall back to medium if model not available in MLX
+        console.print(f"[yellow]Model {model_size} not available in MLX, using medium[/yellow]")
+        mlx_model = MLX_MODELS["medium"]
+
+    transcribe_options = {}
+    if language:
+        transcribe_options["language"] = language
+
+    result = mlx_whisper.transcribe(
+        audio_path,
+        path_or_hf_repo=mlx_model,
+        **transcribe_options,
+    )
+
+    segments = []
+    for segment in result.get("segments", []):
+        segments.append({
+            "start": segment["start"],
+            "end": segment["end"],
+            "text": segment["text"],
+        })
+
+    return segments, result.get("language", "en")
+
+
+def transcribe_with_whisperx(
+    audio_path: str,
+    model_size: str,
+    language: str | None,
+    whisperx_model,
+) -> tuple[list[dict], str]:
+    """Transcribe using WhisperX (CUDA or CPU)."""
+    audio = whisperx.load_audio(audio_path)
+    result = whisperx_model.transcribe(audio, batch_size=16)
+
+    segments = []
+    for segment in result.get("segments", []):
+        segments.append({
+            "start": segment["start"],
+            "end": segment["end"],
+            "text": segment["text"],
+        })
+
+    return segments, result.get("language", "en")
+
+
 def process_channel(
     channel_idx: int,
     audio_path: str,
-    mlx_model: str,
+    backend: WhisperBackend,
+    model_size: str,
     language: str | None,
+    whisperx_model,  # Only used for WhisperBackend.WHISPERX
     diarize_model,
     align_model,
     align_metadata,
@@ -122,34 +223,20 @@ def process_channel(
     min_speakers: int | None,
     max_speakers: int | None,
 ) -> tuple[list[Utterance], str]:
-    """Process a single channel: transcribe with MLX, align, and diarize."""
+    """Process a single channel: transcribe, align, and diarize."""
 
-    # Step 1: Transcribe with MLX Whisper (GPU accelerated on Apple Silicon)
-    transcribe_options = {}
-    if language:
-        transcribe_options["language"] = language
-
-    mlx_result = mlx_whisper.transcribe(
-        audio_path,
-        path_or_hf_repo=mlx_model,
-        **transcribe_options,
-    )
-
-    detected_language = mlx_result.get("language", "en")
-
-    # Convert MLX result to whisperx format for alignment
-    segments = []
-    for segment in mlx_result.get("segments", []):
-        segments.append({
-            "start": segment["start"],
-            "end": segment["end"],
-            "text": segment["text"],
-        })
+    # Step 1: Transcribe with appropriate backend
+    if backend == WhisperBackend.MLX:
+        segments, detected_language = transcribe_with_mlx(audio_path, model_size, language)
+    else:
+        segments, detected_language = transcribe_with_whisperx(
+            audio_path, model_size, language, whisperx_model
+        )
 
     # Step 2: Load audio for whisperx alignment and diarization
     audio = whisperx.load_audio(audio_path)
 
-    # Step 3: Align with whisperx (uses wav2vec2, supports MPS)
+    # Step 3: Align with whisperx (uses wav2vec2)
     result = whisperx.align(
         segments,
         align_model,
@@ -159,7 +246,7 @@ def process_channel(
         return_char_alignments=False,
     )
 
-    # Step 4: Diarize with pyannote (supports MPS)
+    # Step 4: Diarize with pyannote
     diarize_kwargs = {}
     if min_speakers is not None:
         diarize_kwargs["min_speakers"] = min_speakers
@@ -175,7 +262,6 @@ def process_channel(
     utterances = []
     for segment in result.get("segments", []):
         speaker = segment.get("speaker", "UNKNOWN")
-        # Prefix speaker with channel number for clarity
         speaker_label = f"CH{channel_idx + 1}_{speaker}"
 
         utterances.append(Utterance(
@@ -190,7 +276,7 @@ def process_channel(
 
 
 def format_timestamp(seconds: float) -> str:
-    """Convert seconds to SRT/VTT timestamp format."""
+    """Convert seconds to SRT timestamp format."""
     hours = int(seconds // 3600)
     minutes = int((seconds % 3600) // 60)
     secs = int(seconds % 60)
@@ -210,7 +296,6 @@ def format_timestamp_vtt(seconds: float) -> str:
 def write_output(result: TranscriptionResult, output_path: str, format: str):
     """Write transcription result to file in specified format."""
 
-    # Sort utterances by start time for timeline view
     sorted_utterances = sorted(result.utterances, key=lambda u: u.start)
 
     if format == "json":
@@ -222,6 +307,7 @@ def write_output(result: TranscriptionResult, output_path: str, format: str):
             f.write(f"Transcription of: {result.input_file}\n")
             f.write(f"Channels: {result.num_channels}\n")
             f.write(f"Language: {result.language}\n")
+            f.write(f"Backend: {result.backend}\n")
             f.write("=" * 60 + "\n\n")
 
             for u in sorted_utterances:
@@ -250,6 +336,7 @@ def transcribe(
     output_format: str = "json",
     model_size: str = "medium",
     language: str | None = None,
+    backend: str | None = None,
     min_speakers: int | None = None,
     max_speakers: int | None = None,
     hf_token: str | None = None,
@@ -263,6 +350,7 @@ def transcribe(
         output_format: Output format (json, txt, srt, vtt)
         model_size: Whisper model size
         language: Language code (auto-detect if None)
+        backend: Force specific backend (mlx, whisperx, or auto)
         min_speakers: Minimum speakers per channel
         max_speakers: Maximum speakers per channel
         hf_token: Hugging Face token for pyannote models
@@ -274,19 +362,27 @@ def transcribe(
         console.print(f"[red]Error: Input file not found: {input_path}[/red]")
         sys.exit(1)
 
-    # Get MLX model path
-    mlx_model = MLX_MODELS.get(model_size)
-    if not mlx_model:
-        console.print(f"[red]Error: Unknown model size: {model_size}[/red]")
-        console.print(f"[dim]Available: {', '.join(MLX_MODELS.keys())}[/dim]")
-        sys.exit(1)
+    # Detect or use specified backend
+    if backend == "mlx":
+        selected_backend = WhisperBackend.MLX
+    elif backend == "whisperx":
+        selected_backend = WhisperBackend.WHISPERX
+    else:
+        selected_backend = detect_backend()
 
     # Get PyTorch device for alignment and diarization
     pytorch_device = get_pytorch_device()
 
-    console.print(f"[bold]Whisper:[/bold] MLX (Apple Silicon GPU)")
+    # Print configuration
+    console.print(f"[bold]Backend:[/bold] {selected_backend.value}")
+    if selected_backend == WhisperBackend.MLX:
+        mlx_model = MLX_MODELS.get(model_size, MLX_MODELS["medium"])
+        console.print(f"[bold]Whisper:[/bold] MLX ({mlx_model})")
+    else:
+        device, compute = get_whisperx_device()
+        console.print(f"[bold]Whisper:[/bold] whisperx ({device}, {compute})")
     console.print(f"[bold]PyAnnote:[/bold] {pytorch_device}")
-    console.print(f"[bold]Model:[/bold] {model_size} ({mlx_model})")
+    console.print(f"[bold]Model:[/bold] {model_size}")
     console.print(f"[bold]Input:[/bold] {input_path}")
     console.print()
 
@@ -302,8 +398,19 @@ def transcribe(
             console=console,
         ) as progress:
 
+            # Load whisperx model only if using that backend
+            whisperx_model = None
+            if selected_backend == WhisperBackend.WHISPERX:
+                progress.add_task("Loading Whisper model...", total=None)
+                device, compute_type = get_whisperx_device()
+                whisperx_model = whisperx.load_model(
+                    model_size,
+                    device,
+                    compute_type=compute_type,
+                    language=language,
+                )
+
             progress.add_task("Loading alignment model...", total=None)
-            # Load alignment model for whisperx
             align_model, align_metadata = whisperx.load_align_model(
                 language_code=language or "en",
                 device=pytorch_device,
@@ -324,8 +431,10 @@ def transcribe(
             utterances, lang = process_channel(
                 channel_idx=channel_idx,
                 audio_path=channel_path,
-                mlx_model=mlx_model,
+                backend=selected_backend,
+                model_size=model_size,
                 language=language,
+                whisperx_model=whisperx_model,
                 diarize_model=diarize_model,
                 align_model=align_model,
                 align_metadata=align_metadata,
@@ -344,6 +453,7 @@ def transcribe(
             input_file=input_path,
             num_channels=num_channels,
             language=detected_language,
+            backend=selected_backend.value,
             utterances=all_utterances,
         )
 
@@ -374,7 +484,6 @@ def print_summary(result: TranscriptionResult):
     """Print a summary of the transcription."""
     console.print()
 
-    # Count speakers per channel
     speakers_by_channel: dict[int, set[str]] = {}
     for u in result.utterances:
         if u.channel not in speakers_by_channel:
@@ -399,8 +508,12 @@ def print_summary(result: TranscriptionResult):
 
 
 def main():
+    # Combine all available models
+    all_models = list(set(WHISPERX_MODELS) | set(MLX_MODELS.keys()))
+    all_models.sort()
+
     parser = argparse.ArgumentParser(
-        description="Transcribe audio with speaker diarization (runs locally on Apple Silicon)",
+        description="Transcribe audio with speaker diarization (auto-detects best backend)",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
@@ -423,7 +536,7 @@ def main():
 
     parser.add_argument(
         "-m", "--model",
-        choices=list(MLX_MODELS.keys()),
+        choices=all_models,
         default="medium",
         help="Whisper model size (larger = more accurate but slower)",
     )
@@ -431,6 +544,13 @@ def main():
     parser.add_argument(
         "-l", "--language",
         help="Language code (e.g., 'en', 'es', 'fr'). Auto-detected if not specified",
+    )
+
+    parser.add_argument(
+        "-b", "--backend",
+        choices=["auto", "mlx", "whisperx"],
+        default="auto",
+        help="Whisper backend: auto (detect best), mlx (Apple Silicon), whisperx (CUDA/CPU)",
     )
 
     parser.add_argument(
@@ -452,7 +572,7 @@ def main():
 
     args = parser.parse_args()
 
-    # Get HF token - prefer huggingface-cli cache, then args, then env
+    # Get HF token
     hf_token = None
     hf_token_path = Path.home() / ".cache" / "huggingface" / "token"
 
@@ -469,8 +589,10 @@ def main():
     if not hf_token:
         console.print("[yellow]Warning: No Hugging Face token provided.[/yellow]")
         console.print("[dim]Run: uv run huggingface-cli login[/dim]")
-        console.print("[dim]Or set HF_TOKEN environment variable[/dim]")
         console.print()
+
+    # Handle backend
+    backend = None if args.backend == "auto" else args.backend
 
     transcribe(
         input_path=args.input,
@@ -478,6 +600,7 @@ def main():
         output_format=args.format,
         model_size=args.model,
         language=args.language,
+        backend=backend,
         min_speakers=args.min_speakers,
         max_speakers=args.max_speakers,
         hf_token=hf_token,
